@@ -6,6 +6,8 @@
 #----------------------------------------------------------------#
 
 import copy
+import hashlib
+import math
 import numpy as np
 import torch
 import mmcv
@@ -78,6 +80,16 @@ class SPDE2EDataset(NuScenesDataset):
                 class_range=None,
                 new_range_100=False,
                 other_agent_names=[],
+                # Cooperative evaluation: inject noise into the relative pose (veh2inf_rt).
+                # Noise is deterministic per (ego_token, agent_name, level) for reproducibility.
+                extrinsic_noise_level=0,
+                extrinsic_noise_mode='gaussian',
+                extrinsic_noise_seed=0,
+                extrinsic_noise_trans_step=0.0,
+                extrinsic_noise_trans_std=None,
+                extrinsic_noise_rot_step_deg=0.0,
+                extrinsic_noise_rot_std_deg=None,
+                extrinsic_noise_compose='left',
                 *args,
                 **kwargs):
         # init before super init since it is called in parent class
@@ -181,6 +193,74 @@ class SPDE2EDataset(NuScenesDataset):
         self.class_range=class_range
         self.new_range_100 = new_range_100
         self.other_agent_names = other_agent_names
+
+        # Relative-pose noise for V2X robustness sweeps.
+        self.extrinsic_noise_level = int(extrinsic_noise_level)
+        self.extrinsic_noise_mode = str(extrinsic_noise_mode)
+        self.extrinsic_noise_seed = int(extrinsic_noise_seed)
+        self.extrinsic_noise_trans_step = float(extrinsic_noise_trans_step)
+        self.extrinsic_noise_rot_step_deg = float(extrinsic_noise_rot_step_deg)
+        self.extrinsic_noise_compose = str(extrinsic_noise_compose)
+
+        # Prefer explicit std values; otherwise derive from level*step.
+        self.extrinsic_noise_trans_std = (
+            float(extrinsic_noise_trans_std)
+            if extrinsic_noise_trans_std is not None
+            else float(self.extrinsic_noise_level) * self.extrinsic_noise_trans_step
+        )
+        self.extrinsic_noise_rot_std_deg = (
+            float(extrinsic_noise_rot_std_deg)
+            if extrinsic_noise_rot_std_deg is not None
+            else float(self.extrinsic_noise_level) * self.extrinsic_noise_rot_step_deg
+        )
+
+    def _make_extrinsic_noise_rng(self, ego_token, agent_name):
+        """Deterministic RNG so multi-worker / multi-GPU evaluation is stable."""
+        key = f"{self.extrinsic_noise_seed}|{self.extrinsic_noise_level}|{ego_token}|{agent_name}"
+        h = hashlib.md5(key.encode('utf-8')).hexdigest()[:8]
+        seed = int(h, 16)
+        return np.random.RandomState(seed)
+
+    def _noisify_veh2inf_rt(self, veh2inf_rt, ego_token, agent_name):
+        """Apply SE(3) noise to a standard 4x4 transform matrix (not transposed)."""
+        trans_std = float(self.extrinsic_noise_trans_std or 0.0)
+        rot_std_deg = float(self.extrinsic_noise_rot_std_deg or 0.0)
+        if trans_std <= 0.0 and rot_std_deg <= 0.0:
+            return veh2inf_rt
+
+        mode = self.extrinsic_noise_mode
+        if mode not in ('gaussian', 'uniform'):
+            raise ValueError(f"Unsupported extrinsic_noise_mode={mode!r}; expected 'gaussian' or 'uniform'")
+        if self.extrinsic_noise_compose not in ('left', 'right'):
+            raise ValueError(
+                f"Unsupported extrinsic_noise_compose={self.extrinsic_noise_compose!r}; expected 'left' or 'right'")
+
+        rng = self._make_extrinsic_noise_rng(ego_token=ego_token, agent_name=agent_name)
+
+        dx = dy = 0.0
+        if trans_std > 0.0:
+            if mode == 'gaussian':
+                dx, dy = rng.normal(loc=0.0, scale=trans_std, size=2)
+            else:
+                dx, dy = rng.uniform(low=-trans_std, high=trans_std, size=2)
+
+        theta = 0.0
+        if rot_std_deg > 0.0:
+            rot_std_rad = math.radians(rot_std_deg)
+            if mode == 'gaussian':
+                theta = float(rng.normal(loc=0.0, scale=rot_std_rad))
+            else:
+                theta = float(rng.uniform(low=-rot_std_rad, high=rot_std_rad))
+
+        c, s = math.cos(theta), math.sin(theta)
+        r_err = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        n = np.eye(4, dtype=np.float32)
+        n[:3, :3] = r_err
+        n[:3, 3] = np.array([dx, dy, 0.0], dtype=np.float32)
+
+        if self.extrinsic_noise_compose == 'left':
+            return n @ veh2inf_rt
+        return veh2inf_rt @ n
 
     def __len__(self):
         if not self.is_debug:
@@ -628,6 +708,10 @@ class SPDE2EDataset(NuScenesDataset):
         if 'VehLidar2InfLidar_rotation' in info and 'VehLidar2InfLidar_translation' in info:        
             veh2inf_rt[:3, :3] = veh2inf_r
             veh2inf_rt[:3, 3] = veh2inf_t
+            if agent_name != 'ego_vehicle':
+                # Apply extrinsic noise in the standard (non-transposed) convention.
+                veh2inf_rt = self._noisify_veh2inf_rt(
+                    veh2inf_rt, ego_token=self.data_infos[index]['token'], agent_name=agent_name)
             veh2inf_rt = veh2inf_rt.T
         input_dict.update(dict(veh2inf_rt=veh2inf_rt.astype(np.float32)))
 
@@ -778,6 +862,9 @@ class SPDE2EDataset(NuScenesDataset):
         if 'VehLidar2InfLidar_rotation' in info and 'VehLidar2InfLidar_translation' in info:        
             veh2inf_rt[:3, :3] = veh2inf_r
             veh2inf_rt[:3, 3] = veh2inf_t
+            if agent_name != 'ego_vehicle':
+                veh2inf_rt = self._noisify_veh2inf_rt(
+                    veh2inf_rt, ego_token=self.data_infos[index]['token'], agent_name=agent_name)
             veh2inf_rt = veh2inf_rt.T
         input_dict.update(dict(veh2inf_rt=veh2inf_rt.astype(np.float32)))
 

@@ -24,6 +24,22 @@ import os.path as osp
 
 warnings.filterwarnings("ignore")
 
+# DataLoader workers are forked from this process; limit OpenCV threading to
+# avoid severe CPU oversubscription (default is often ~= num CPU cores).
+try:
+    cv2.setNumThreads(0)
+    cv2.ocl.setUseOpenCL(False)
+except Exception:
+    pass
+
+# Keep CPU thread pools small; most heavy ops are on GPU in this repo and
+# oversubscribing CPU threads can slow down data loading + distributed eval.
+try:
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+except Exception:
+    pass
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description='MMDet test (and eval) a model')
